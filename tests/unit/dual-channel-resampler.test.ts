@@ -41,6 +41,51 @@ describe("LinearResampler", () => {
     expect(() => new LinearResampler(0, 16000)).toThrow();
     expect(() => new LinearResampler(48000, -1)).toThrow();
   });
+
+  it("clamps non-finite input samples to zero and recovers on the next chunk", () => {
+    const r = new LinearResampler(48000, 16000);
+    const good = new Float32Array(480);
+    for (let i = 0; i < 480; i++) good[i] = 0.5;
+    r.process(good);
+
+    const poisoned = new Float32Array(480).fill(NaN);
+    const out = r.process(poisoned);
+    for (const sample of out) expect(Number.isFinite(sample)).toBe(true);
+
+    // A subsequent clean chunk must produce clean, continuous output.
+    const recovered = r.process(good);
+    for (const sample of recovered) expect(Number.isFinite(sample)).toBe(true);
+  });
+
+  it("self-heals when the carried-over sample has become NaN", () => {
+    const r = new LinearResampler(48000, 16000);
+    (r as unknown as { lastSample: number }).lastSample = NaN;
+    const input = new Float32Array(480).fill(0.25);
+    const out = r.process(input);
+    for (const sample of out) expect(Number.isFinite(sample)).toBe(true);
+  });
+
+  it("round-trips phase state via snapshot/restore", () => {
+    const r = new LinearResampler(48000, 16000);
+    const first = new Float32Array(480);
+    for (let i = 0; i < 480; i++) first[i] = i / 480;
+    r.process(first);
+    const archive = r.snapshot();
+
+    const restored = new LinearResampler(48000, 16000);
+    expect(restored.restore(archive)).toBe(true);
+    const next = new Float32Array(480);
+    for (let i = 0; i < 480; i++) next[i] = (480 + i) / 960;
+    const out = restored.process(next);
+    for (const sample of out) expect(Number.isFinite(sample)).toBe(true);
+  });
+
+  it("rejects a corrupt resampler snapshot", () => {
+    const r = new LinearResampler(48000, 16000);
+    expect(r.restore({ lastSample: NaN, fractional: 0 })).toBe(false);
+    expect(r.restore({ lastSample: 0, fractional: -1 })).toBe(false);
+    expect(r.restore(null)).toBe(false);
+  });
 });
 
 describe("float32ToPcm16", () => {

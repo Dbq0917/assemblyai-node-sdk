@@ -224,4 +224,105 @@ describe("VadTimeline window behavior", () => {
     const inWindow = t.framesInWindow(0, 1000);
     expect(inWindow.length).toBe(3);
   });
+
+  it("inserts out-of-order frames in timestamp order so windows stay correct", () => {
+    const t = new VadTimeline(60_000);
+    // A late frame (ts=100) arrives after the real later frames. It must slot
+    // in before them instead of blocking the ordered window scan.
+    t.pushFrame(frame(200, "mic", true, 0.5));
+    t.pushFrame(frame(300, "system", true, 0.5));
+    const accepted = t.pushFrame(frame(100, "mic", true, 0.5));
+    expect(accepted).toBe(true);
+    expect(t.framesInWindow(0, 1000).map((f) => f.ts)).toEqual([100, 200, 300]);
+    // The late frame must not short-circuit the scan: a window past it still
+    // sees the newer frames (regression for "empty window behind a late frame").
+    expect(t.framesInWindow(150, 350).map((f) => f.ts)).toEqual([200, 300]);
+  });
+
+  it("keeps ordered inserts correct after the backing store is compacted", () => {
+    // A small window forces the head offset past the compaction threshold.
+    const t = new VadTimeline(10);
+    for (let ts = 0; ts < 5_000; ts += 10) {
+      t.pushFrame(frame(ts, "mic", true));
+    }
+    // The store has been compacted (head reset to 0 over a fresh array); a
+    // late insert must still land in order without resurrecting dead frames.
+    const all = t.framesInWindow(0, 100_000);
+    expect(all.length).toBeGreaterThan(0);
+    const lateTs = all[0].ts + 5;
+    expect(t.pushFrame(frame(lateTs, "system", true))).toBe(true);
+    const timestamps = t.framesInWindow(0, 100_000).map((f) => f.ts);
+    const sorted = [...timestamps].sort((a, b) => a - b);
+    expect(timestamps).toEqual(sorted);
+  });
+
+  it("drops frames older than the confirmed position and prunes them", () => {
+    const t = new VadTimeline(60_000);
+    t.pushFrame(frame(100, "mic", true));
+    t.pushFrame(frame(200, "mic", true));
+    t.confirmPosition(200);
+    expect(t.getConfirmedTs()).toBe(200);
+    // Stale re-delivery of an old frame: rejected.
+    expect(t.pushFrame(frame(150, "system", true))).toBe(false);
+    // New frames still land.
+    expect(t.pushFrame(frame(300, "system", true))).toBe(true);
+    // Frames strictly older than the mark are pruned; the frame at the mark
+    // (ts === confirmedTs) is retained so boundary windows stay idempotent.
+    expect(t.framesInWindow(0, 1000).map((f) => f.ts)).toEqual([200, 300]);
+  });
+
+  it("rejects malformed and non-finite frames", () => {
+    const t = new VadTimeline(60_000);
+    expect(t.pushFrame(frame(NaN, "mic", true))).toBe(false);
+    expect(
+      t.pushFrame({ ts: 10, channel: "mic", active: true, rms: NaN }),
+    ).toBe(false);
+    expect(t.pushFrame({ ts: 10, channel: "", active: true, rms: 0.5 })).toBe(
+      false,
+    );
+    expect(t.framesInWindow(0, 1000)).toHaveLength(0);
+  });
+
+  it("round-trips ordered frames and the confirmed position via snapshot/restore", () => {
+    const t = new VadTimeline(1000);
+    t.pushFrame(frame(100, "mic", true));
+    t.pushFrame(frame(300, "system", true));
+    t.confirmPosition(100);
+    const archive = t.snapshot();
+
+    const restored = new VadTimeline(1000);
+    expect(restored.restore(archive)).toBe(true);
+    expect(restored.getConfirmedTs()).toBe(100);
+    expect(restored.framesInWindow(0, 1000).map((f) => f.ts)).toEqual([
+      100, 300,
+    ]);
+    // The watermark survives restore: old frames stay rejected.
+    expect(restored.pushFrame(frame(50, "mic", true))).toBe(false);
+  });
+
+  it("rejects corrupt snapshots without mutating the live timeline", () => {
+    const t = new VadTimeline(1000);
+    t.pushFrame(frame(100, "mic", true));
+
+    expect(t.restore({ windowMs: 2000, frames: [], confirmedTs: 0 })).toBe(
+      false,
+    );
+    expect(
+      t.restore({
+        windowMs: 1000,
+        frames: [{ ts: 50, channel: "mic", active: true, rms: 0.5 }],
+        confirmedTs: 100,
+      }),
+    ).toBe(false);
+    expect(
+      t.restore({
+        windowMs: 1000,
+        frames: [{ ts: NaN, channel: "mic", active: true, rms: 0.5 }],
+        confirmedTs: 0,
+      }),
+    ).toBe(false);
+
+    // Live state is untouched.
+    expect(t.framesInWindow(0, 1000).map((f) => f.ts)).toEqual([100]);
+  });
 });

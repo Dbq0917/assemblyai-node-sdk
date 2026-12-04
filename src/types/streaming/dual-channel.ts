@@ -39,6 +39,19 @@ export type VadDetectorResult = {
 export interface VadDetector {
   process(frame: Float32Array): VadDetectorResult;
   reset(): void;
+  /**
+   * Optional. Serialize the detector's adapted state (e.g. noise floor) so a
+   * disconnect recovery can continue with the same per-channel state instead
+   * of resetting it. Detectors without these methods simply cannot be
+   * snapshotted; recovery then keeps the live detector untouched.
+   */
+  snapshot?: () => unknown;
+  /**
+   * Optional. Restore state produced by `snapshot`. Must return `false`
+   * (leaving current state untouched) when the archive is malformed rather
+   * than throwing, so a corrupt archive cannot wedge the detector.
+   */
+  restore?: (snapshot: unknown) => boolean;
 }
 
 /**
@@ -55,3 +68,48 @@ export class BrowserOnlyError extends Error {
     this.name = "BrowserOnlyError";
   }
 }
+
+/**
+ * Archive of one channel's live processing state, captured on disconnect and
+ * replayed on recovery. The detector payload is opaque to callers — each
+ * `VadDetector` defines its own snapshot shape (see
+ * {@link EnergyVad.snapshot}). A missing/`null` detector payload means the
+ * detector was not snapshot-capable and recovery leaves its live state alone.
+ */
+export type DualChannelChannelSnapshot = {
+  name: string;
+  /** Interleaved Int16 PCM queued for the next mix flush. */
+  pendingSamples: number[];
+  /** Total target-rate samples ingested since the session started. */
+  samplesReceived: number;
+  /** Partial 20 ms VAD frame accumulated across `sendAudio` calls. */
+  vadFloatBuffer: number[];
+  /** Fill index into `vadFloatBuffer`. */
+  vadBufferIdx: number;
+  /** Detector-specific state (e.g. adapted noise floor), when supported. */
+  vadState: unknown;
+};
+
+/**
+ * Serializable archive of a dual-channel `StreamingTranscriber`'s full local
+ * state for disconnect recovery. Designed to survive `JSON.stringify` /
+ * `JSON.parse` round trips, so callers can persist it anywhere.
+ */
+export type DualChannelSnapshot = {
+  version: 1;
+  /** Ordered VAD frames and the confirmed high-water mark. */
+  timeline: {
+    windowMs: number;
+    frames: VadFrame[];
+    confirmedTs: number;
+  };
+  /** `turn_order` values already attributed and emitted to the caller. */
+  confirmedTurnOrders: number[];
+  /** Per-channel VAD and mix-buffer state. */
+  channels: DualChannelChannelSnapshot[];
+  /**
+   * Per-`speaker_label` cumulative active-VAD RMS per channel, present only
+   * for the `speaker-history` unknown-channel resolution method.
+   */
+  speakerHistory?: Record<string, Record<string, number>>;
+};

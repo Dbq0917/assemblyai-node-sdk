@@ -421,10 +421,11 @@ describe("StreamingTranscriber resolveUnknownChannelsMethod = 'window'", () => {
       end: number;
       speaker?: string;
     }>,
+    turnOrder = 1,
   ): TurnEvent {
     return {
       type: "Turn",
-      turn_order: 1,
+      turn_order: turnOrder,
       turn_is_formatted: false,
       end_of_turn: true,
       transcript: words.map((w) => w.text).join(" "),
@@ -739,10 +740,11 @@ describe("StreamingTranscriber resolveUnknownChannelsMethod = 'speaker-history'"
       end: number;
       speaker?: string;
     }>,
+    turnOrder = 1,
   ): TurnEvent {
     return {
       type: "Turn",
-      turn_order: 1,
+      turn_order: turnOrder,
       turn_is_formatted: false,
       end_of_turn: true,
       transcript: words.map((w) => w.text).join(" "),
@@ -786,7 +788,7 @@ describe("StreamingTranscriber resolveUnknownChannelsMethod = 'speaker-history'"
     // via per-word VAD, but speaker-history should fill it as mic.
     server.send(
       JSON.stringify(
-        makeTurn([{ text: "yeah", start: 100_000, end: 100_500 }]),
+        makeTurn([{ text: "yeah", start: 100_000, end: 100_500 }], 2),
       ),
     );
     const turn = received[1];
@@ -812,7 +814,9 @@ describe("StreamingTranscriber resolveUnknownChannelsMethod = 'speaker-history'"
 
     // Future word with no VAD evidence — speaker A's history is split, so no fill.
     server.send(
-      JSON.stringify(makeTurn([{ text: "x", start: 100_000, end: 100_400 }])),
+      JSON.stringify(
+        makeTurn([{ text: "x", start: 100_000, end: 100_400 }], 2),
+      ),
     );
     expect(received[1].words[0].channel).toBe("unknown");
     expect(received[1].words[0].channelResolved).toBeUndefined();
@@ -841,7 +845,7 @@ describe("StreamingTranscriber resolveUnknownChannelsMethod = 'speaker-history'"
     // history might still favor system (5 mic frames << 20 system frames),
     // but speaker-history must not override confident VAD decisions.
     server.send(
-      JSON.stringify(makeTurn([{ text: "actually", start: 460, end: 560 }])),
+      JSON.stringify(makeTurn([{ text: "actually", start: 460, end: 560 }], 2)),
     );
     expect(received[1].words[0].channel).toBe("mic");
     expect(received[1].words[0].channelResolved).toBeUndefined();

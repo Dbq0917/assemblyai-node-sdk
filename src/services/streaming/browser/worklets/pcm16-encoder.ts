@@ -38,8 +38,13 @@ class Pcm16EncoderProcessor extends AudioWorkletProcessor {
       const i = Math.floor(pos);
       const frac = pos - i;
       const a = i === 0 ? this.lastSample : mono[i - 1];
-      const b = mono[i];
-      const sample = a + (b - a) * frac;
+      // Device changes can deliver NaN/Infinity frames. A non-finite value in
+      // lastSample would poison every later interpolation, so clamp bad
+      // samples to zero instead of carrying them into the phase state.
+      const safeA = Number.isFinite(a) ? a : 0;
+      const rawB = mono[i];
+      const b = Number.isFinite(rawB) ? rawB : 0;
+      const sample = safeA + (b - safeA) * frac;
       const clamped = sample < -1 ? -1 : sample > 1 ? 1 : sample;
       this.buffer[this.bufferIdx++] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
       if (this.bufferIdx === this.chunkSize) {
@@ -54,7 +59,8 @@ class Pcm16EncoderProcessor extends AudioWorkletProcessor {
       }
       pos += this.ratio;
     }
-    this.lastSample = mono[mono.length - 1];
+    const tail = mono[mono.length - 1];
+    if (Number.isFinite(tail)) this.lastSample = tail;
     this.fractional = pos - mono.length;
     return true;
   }

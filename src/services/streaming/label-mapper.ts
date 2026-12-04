@@ -6,23 +6,116 @@ export type LabelMapperParams = {
   dominanceRatio: number;
 };
 
+/** Serializable archive of a `VadTimeline` for disconnect recovery. */
+export type VadTimelineSnapshot = {
+  windowMs: number;
+  /** Frames in stream-relative ms order. */
+  frames: VadFrame[];
+  /**
+   * High-water mark of confirmed stream positions. Frames older than this are
+   * stale and rejected on insert.
+   */
+  confirmedTs: number;
+};
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isValidFrame(frame: VadFrame): boolean {
+  return (
+    typeof frame === "object" &&
+    frame !== null &&
+    isFiniteNumber(frame.ts) &&
+    typeof frame.channel === "string" &&
+    frame.channel.length > 0 &&
+    typeof frame.active === "boolean" &&
+    isFiniteNumber(frame.rms)
+  );
+}
+
 /**
- * Append-only ring buffer of VAD frames in stream-relative ms order.
- * `pushFrame` is O(1) amortized; `framesInWindow` is O(n) over kept frames,
- * which is fine for the per-word lookups we do (a 30 s window at 50 frames/s
- * per channel × 2 channels = 3000 entries, scanned once per word).
+ * Largest index whose frame has `ts <= targetTs` (binary search over the
+ * ordered frame store, including the compacted `head` offset). Returns
+ * `head - 1` when every kept frame is newer than `targetTs`.
+ */
+function upperBoundTs(
+  frames: VadFrame[],
+  head: number,
+  targetTs: number,
+): number {
+  let lo = head;
+  let hi = frames.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (frames[mid].ts <= targetTs) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+/**
+ * Ring buffer of VAD frames kept in stream-relative ms order.
+ *
+ * Frames from two independent channels can arrive out of order, so inserts
+ * are placed in timestamp order rather than appended: an out-of-order frame
+ * must not land ahead of newer frames, or `framesInWindow`'s ordered scan
+ * would stop early and return an empty window for the real frames.
+ *
+ * `confirmPosition` advances a high-water mark once a turn has been
+ * attributed up to that position. Any frame older than the mark is a stale
+ * re-delivery and is rejected on insert. Confirmed frames are also pruned
+ * from the store so old channel attribution cannot linger behind.
  *
  * Runtime-agnostic — no DOM or Web Audio dependencies.
  */
 export class VadTimeline {
   private frames: VadFrame[] = [];
   private head = 0;
+  private confirmedTs = 0;
 
   constructor(private readonly windowMs: number) {}
 
-  pushFrame(frame: VadFrame): void {
-    this.frames.push(frame);
-    const cutoff = frame.ts - this.windowMs;
+  /**
+   * Insert a frame in timestamp order.
+   *
+   * @returns `true` when the frame was stored; `false` when it was rejected
+   * (malformed or older than the confirmed position).
+   */
+  pushFrame(frame: VadFrame): boolean {
+    if (!isValidFrame(frame)) return false;
+    if (frame.ts < this.confirmedTs) return false;
+
+    // Insert just before the first frame with a strictly larger timestamp so
+    // equal-timestamp frames keep their arrival order (and channel order for
+    // the two channels sharing a timestamp).
+    const insertAt = Math.max(
+      this.head,
+      upperBoundTs(this.frames, this.head, frame.ts) + 1,
+    );
+    this.frames.splice(insertAt, 0, frame);
+
+    this.evict(frame.ts - this.windowMs);
+    return true;
+  }
+
+  /**
+   * Advance the confirmed high-water mark. Frames at or before the mark are
+   * attributed already; older frames arriving afterwards are discarded.
+   */
+  confirmPosition(ts: number): void {
+    if (!isFiniteNumber(ts) || ts <= this.confirmedTs) return;
+    this.confirmedTs = ts;
+    this.evict(this.confirmedTs);
+  }
+
+  /** Current confirmed position in stream-relative ms. */
+  getConfirmedTs(): number {
+    return this.confirmedTs;
+  }
+
+  /** Drop retained frames with `ts < cutoff` from the front of the store. */
+  private evict(cutoff: number): void {
     while (
       this.head < this.frames.length &&
       this.frames[this.head].ts < cutoff
@@ -46,9 +139,55 @@ export class VadTimeline {
     return out;
   }
 
+  /** Archive the ordered frames and the confirmed position for recovery. */
+  snapshot(): VadTimelineSnapshot {
+    return {
+      windowMs: this.windowMs,
+      frames: this.frames.slice(this.head),
+      confirmedTs: this.confirmedTs,
+    };
+  }
+
+  /**
+   * Restore from an archive produced by `snapshot()`.
+   *
+   * @returns `true` on success. A malformed archive (wrong window, bad frame
+   * shape, non-finite values) is rejected wholesale and leaves the current
+   * timeline untouched, so a corrupt archive can never wedge the detector.
+   */
+  restore(snapshot: VadTimelineSnapshot): boolean {
+    if (
+      typeof snapshot !== "object" ||
+      snapshot === null ||
+      !isFiniteNumber(snapshot.windowMs) ||
+      snapshot.windowMs !== this.windowMs ||
+      !isFiniteNumber(snapshot.confirmedTs) ||
+      snapshot.confirmedTs < 0 ||
+      !Array.isArray(snapshot.frames)
+    ) {
+      return false;
+    }
+
+    const frames: VadFrame[] = [];
+    let lastTs = 0;
+    for (const frame of snapshot.frames) {
+      if (!isValidFrame(frame) || frame.ts < snapshot.confirmedTs) return false;
+      if (frames.length > 0 && frame.ts < lastTs) return false;
+      frames.push(frame);
+      lastTs = frame.ts;
+    }
+
+    this.frames = frames;
+    this.head = 0;
+    this.confirmedTs = snapshot.confirmedTs;
+    this.evict(lastTs - this.windowMs);
+    return true;
+  }
+
   clear(): void {
     this.frames = [];
     this.head = 0;
+    this.confirmedTs = 0;
   }
 }
 

@@ -50,4 +50,58 @@ describe("EnergyVad", () => {
     expect(result.energy).toBeGreaterThan(0);
     expect(result.energy).toBeLessThan(1);
   });
+
+  it("treats frames containing NaN as silence and never poisons the noise floor", () => {
+    const vad = new EnergyVad({ initialNoiseFloor: 1e-4, hangoverFrames: 0 });
+    for (let i = 0; i < 5; i++) vad.process(silence());
+
+    const nanFrame = new Float32Array(FRAME).fill(NaN);
+    const result = vad.process(nanFrame);
+    expect(result.active).toBe(false);
+    expect(result.energy).toBe(0);
+
+    // The floor stayed finite: a real loud tone is still detected afterwards.
+    expect(vad.process(tone(0.5)).active).toBe(true);
+  });
+
+  it("treats Infinity samples as silence instead of locking the detector", () => {
+    const vad = new EnergyVad({ initialNoiseFloor: 1e-4, hangoverFrames: 0 });
+    const infFrame = new Float32Array(FRAME).fill(Infinity);
+    expect(vad.process(infFrame).active).toBe(false);
+    expect(vad.process(tone(0.5)).active).toBe(true);
+  });
+
+  it("falls back to the initial floor when state is externally corrupted", () => {
+    const vad = new EnergyVad({ initialNoiseFloor: 1e-4, hangoverFrames: 0 });
+    // Simulate a poisoned detector (e.g. pre-fix NaN propagation).
+    (vad as unknown as { noiseFloor: number }).noiseFloor = NaN;
+    expect(vad.process(tone(0.5)).active).toBe(true);
+  });
+
+  it("rejects a non-positive initial noise floor", () => {
+    const vad = new EnergyVad({ initialNoiseFloor: NaN });
+    expect(vad.process(tone(0.5)).active).toBe(true);
+  });
+
+  it("preserves the adapted noise floor across snapshot/restore", () => {
+    const vad = new EnergyVad({ initialNoiseFloor: 1e-4, hangoverFrames: 0 });
+    // Adapt the floor with repeated silence.
+    for (let i = 0; i < 20; i++) vad.process(silence());
+    const archive = vad.snapshot();
+
+    const restored = new EnergyVad({ initialNoiseFloor: 1e-4 });
+    expect(restored.restore(archive)).toBe(true);
+    expect((restored as unknown as { noiseFloor: number }).noiseFloor).toBe(
+      (vad as unknown as { noiseFloor: number }).noiseFloor,
+    );
+  });
+
+  it("rejects a corrupt snapshot and keeps its current floor", () => {
+    const vad = new EnergyVad({ initialNoiseFloor: 1e-4 });
+    const before = (vad as unknown as { noiseFloor: number }).noiseFloor;
+    expect(vad.restore({ noiseFloor: NaN, hangoverRemaining: 0 })).toBe(false);
+    expect(vad.restore({ noiseFloor: -1, hangoverRemaining: 0 })).toBe(false);
+    expect(vad.restore(null)).toBe(false);
+    expect((vad as unknown as { noiseFloor: number }).noiseFloor).toBe(before);
+  });
 });

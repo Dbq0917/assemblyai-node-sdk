@@ -25,7 +25,12 @@ import {
   SilenceEvent,
   TerminationEvent,
 } from "../..";
-import type { VadDetector, VadFrame } from "../../types/streaming/dual-channel";
+import type {
+  DualChannelChannelSnapshot,
+  DualChannelSnapshot,
+  VadDetector,
+  VadFrame,
+} from "../../types/streaming/dual-channel";
 import { EnergyVad } from "./energy-vad";
 import { attributeTurn, rollUpTurnChannel, VadTimeline } from "./label-mapper";
 import {
@@ -276,6 +281,13 @@ export class StreamingTranscriber {
   // cumulative active-VAD RMS per channel. Allocated only when that method is
   // configured.
   private speakerHistory?: Map<string, Map<string, number>>;
+  /**
+   * `turn_order` values already fully attributed and emitted. A Turn whose
+   * order is in this set is a server-side replay (e.g. re-sent after a
+   * dropped socket): it must be dropped without re-attributing, mutating a
+   * turn the caller has already rendered, or re-emitting the event.
+   */
+  private confirmedTurnOrders?: Set<number>;
 
   constructor(params: StreamingTranscriberParams) {
     this.params = {
@@ -333,6 +345,7 @@ export class StreamingTranscriber {
       ) {
         this.speakerHistory = new Map();
       }
+      this.confirmedTurnOrders = new Set();
       // 20 ms VAD frames at the transcriber's target sample rate. The
       // constructor check above guarantees sampleRate in dual-channel mode.
       const sampleRate = params.sampleRate!;
@@ -835,23 +848,7 @@ Learn more at https://github.com/AssemblyAI/assemblyai-node-sdk/blob/main/docs/c
             break;
           }
           case "Turn": {
-            if (this.isDualChannel && this.timeline && this.attributionParams) {
-              attributeTurn(message, this.timeline, {
-                dominanceRatio: this.attributionParams.dominanceRatio,
-              });
-              switch (this.attributionParams.resolveUnknownChannelsMethod) {
-                case "window":
-                  this.resolveUnknownChannelsByWindow(message);
-                  break;
-                case "speaker-history":
-                  this.resolveUnknownChannelsBySpeakerHistory(message);
-                  break;
-                case "none":
-                  // Leave "unknown" words as-is.
-                  break;
-              }
-            }
-            this.listeners.turn?.(message);
+            this.handleTurn(message);
             break;
           }
           case "SpeechStarted": {
@@ -966,20 +963,33 @@ Learn more at https://github.com/AssemblyAI/assemblyai-node-sdk/blob/main/docs/c
     const frameSize = this.vadFrameSamples;
 
     for (let i = 0; i < samples.length; i++) {
-      const s = samples[i];
+      // Defense in depth: a view over a mis-resampled buffer can in theory
+      // carry a non-finite reading on some runtimes. A NaN sample would
+      // poison the VAD frame energy and, through the EMA, the noise floor —
+      // collapse it to silence before it reaches the detector.
+      const raw = samples[i];
+      const s = Number.isFinite(raw) ? raw : 0;
       buf.push(s);
       vadBuf[vadIdx++] = s / 0x8000;
       received++;
       if (vadIdx === frameSize) {
         const result = vad.process(vadBuf);
+        const ts = (received / sampleRate) * 1000;
+        if (!Number.isFinite(ts)) {
+          vadIdx = 0;
+          continue;
+        }
         const frame: VadFrame = {
-          ts: (received / sampleRate) * 1000,
+          ts,
           channel: name,
           active: result.active,
           rms: result.energy,
         };
-        this.timeline!.pushFrame(frame);
-        this.listeners.vad?.(frame);
+        // Ordered insert drops stale frames (older than the confirmed
+        // position); only accepted frames are surfaced as VAD events.
+        if (this.timeline!.pushFrame(frame)) {
+          this.listeners.vad?.(frame);
+        }
         vadIdx = 0;
       }
     }
@@ -1150,6 +1160,299 @@ Learn more at https://github.com/AssemblyAI/assemblyai-node-sdk/blob/main/docs/c
     }
 
     if (mutated) turn.channel = rollUpTurnChannel(turn.words);
+  }
+
+  /**
+   * Attribute and emit one server `Turn` message, exactly once per
+   * `turn_order`.
+   *
+   * The server can replay a turn it already delivered (most commonly while a
+   * client is reconnecting over a new window). A replayed turn is dropped
+   * before any local processing: re-attributing it would recompute channels
+   * against a timeline that no longer holds the original frames, overwrite
+   * the channels on a turn the caller has already rendered, leave stale
+   * speaker-history entries behind, and fire the `turn` listener a second
+   * time.
+   *
+   * Partial turns (`end_of_turn === false`) keep flowing — the server revises
+   * the same in-progress turn repeatedly — and are only recorded once they
+   * finalize.
+   */
+  private handleTurn(turn: TurnEvent): void {
+    const alreadyConfirmed =
+      this.confirmedTurnOrders?.has(turn.turn_order) ?? false;
+    if (alreadyConfirmed) return;
+
+    if (this.isDualChannel && this.timeline && this.attributionParams) {
+      attributeTurn(turn, this.timeline, {
+        dominanceRatio: this.attributionParams.dominanceRatio,
+      });
+      switch (this.attributionParams.resolveUnknownChannelsMethod) {
+        case "window":
+          this.resolveUnknownChannelsByWindow(turn);
+          break;
+        case "speaker-history":
+          this.resolveUnknownChannelsBySpeakerHistory(turn);
+          break;
+        case "none":
+          // Leave "unknown" words as-is.
+          break;
+      }
+
+      if (turn.end_of_turn) {
+        // Every frame referenced by this turn is now consumed: advance the
+        // confirmed high-water mark so late/duplicate frames cannot insert
+        // behind it, and remember the order so a replay is ignored. The mark
+        // uses the last word's start rather than end: frames inside the final
+        // word's [start, end] window have already been read, but a genuinely
+        // new frame timestamped within that window must still be accepted.
+        const lastWordStart = turn.words.reduce(
+          (max, word) =>
+            Number.isFinite(word.start) ? Math.max(max, word.start) : max,
+          0,
+        );
+        this.timeline.confirmPosition(lastWordStart);
+        this.confirmedTurnOrders?.add(turn.turn_order);
+      }
+    } else if (turn.end_of_turn) {
+      this.confirmedTurnOrders?.add(turn.turn_order);
+    }
+
+    this.listeners.turn?.(turn);
+  }
+
+  /**
+   * Archive all local dual-channel state so a reconnect can resume without
+   * recomputing from scratch. Returns `undefined` in single-channel mode.
+   *
+   * The result is plain JSON-compatible data: ordered VAD frames and the
+   * confirmed position, per-channel mix buffers / sample counters / partial
+   * VAD frames / adapted detector state, the emitted-turn ledger, and (when
+   * configured) speaker-history evidence. Callers typically persist it on
+   * socket `close`/`error` and pass it to {@link restoreDualChannelState}
+   * after `connect()` succeeds on the replacement socket.
+   */
+  captureDualChannelSnapshot(): DualChannelSnapshot | undefined {
+    if (
+      !this.isDualChannel ||
+      !this.channelNames ||
+      !this.channelBuffers ||
+      !this.channelSamplesReceived ||
+      !this.channelVadFloatBuffers ||
+      !this.channelVadBufferIdx ||
+      !this.channelVads ||
+      !this.timeline
+    ) {
+      return undefined;
+    }
+
+    const channels: DualChannelChannelSnapshot[] = this.channelNames.map(
+      (name) => {
+        const vad = this.channelVads!.get(name)!;
+        let vadState: unknown = null;
+        if (typeof vad.snapshot === "function") {
+          try {
+            vadState = vad.snapshot();
+          } catch {
+            // A detector that fails to snapshot is treated as non-snapshot
+            // capable; recovery keeps its live state instead.
+            vadState = null;
+          }
+        }
+        return {
+          name,
+          pendingSamples: [...this.channelBuffers!.get(name)!],
+          samplesReceived: this.channelSamplesReceived!.get(name)!,
+          vadFloatBuffer: Array.from(this.channelVadFloatBuffers!.get(name)!),
+          vadBufferIdx: this.channelVadBufferIdx!.get(name)!,
+          vadState,
+        };
+      },
+    );
+
+    const snapshot: DualChannelSnapshot = {
+      version: 1,
+      timeline: this.timeline.snapshot(),
+      confirmedTurnOrders: [...(this.confirmedTurnOrders ?? [])],
+      channels,
+    };
+
+    if (this.speakerHistory) {
+      snapshot.speakerHistory = {};
+      for (const [speaker, entry] of this.speakerHistory) {
+        snapshot.speakerHistory[speaker] = Object.fromEntries(entry);
+      }
+    }
+
+    return snapshot;
+  }
+
+  /**
+   * Restore local dual-channel state from a
+   * {@link captureDualChannelSnapshot} archive after reconnecting.
+   *
+   * Recovery is deliberately cheap — frames, the confirmed position and every
+   * channel's adapted detector/buffer state are rehydrated as-is; already
+   * rendered turns are never re-attributed because the turn ledger is
+   * restored too.
+   *
+   * @returns `true` when the archive was applied. A malformed or incompatible
+   * archive (wrong shape, unknown channel, non-finite values, corrupt
+   * detector payload) is rejected with a warning and leaves the running
+   * session untouched, so a bad archive can never permanently wedge VAD — the
+   * transcriber keeps operating with its current adaptive noise floors.
+   */
+  restoreDualChannelState(snapshot: DualChannelSnapshot): boolean {
+    if (
+      !this.isDualChannel ||
+      !this.channelNames ||
+      !this.channelBuffers ||
+      !this.channelSamplesReceived ||
+      !this.channelVadFloatBuffers ||
+      !this.channelVadBufferIdx ||
+      !this.channelVads ||
+      !this.timeline ||
+      !this.confirmedTurnOrders
+    ) {
+      return false;
+    }
+
+    const reason = this.validateDualChannelSnapshot(snapshot);
+    if (reason) {
+      console.warn(
+        `restoreDualChannelState: ${reason}; keeping current state.`,
+      );
+      return false;
+    }
+
+    // Detector restore can reject a corrupt payload. Validate every channel
+    // before mutating anything so a failure stays atomic.
+    for (const archived of snapshot.channels) {
+      const vad = this.channelVads.get(archived.name);
+      if (
+        archived.vadState !== null &&
+        archived.vadState !== undefined &&
+        (!vad ||
+          typeof vad.restore !== "function" ||
+          !this.probeVadRestore(vad, archived.vadState))
+      ) {
+        console.warn(
+          `restoreDualChannelState: corrupt VAD archive for channel "${archived.name}"; keeping current state.`,
+        );
+        return false;
+      }
+    }
+
+    if (!this.timeline.restore(snapshot.timeline)) {
+      console.warn(
+        "restoreDualChannelState: corrupt timeline archive; keeping current state.",
+      );
+      return false;
+    }
+
+    for (const archived of snapshot.channels) {
+      this.channelBuffers.set(archived.name, [...archived.pendingSamples]);
+      this.channelSamplesReceived.set(archived.name, archived.samplesReceived);
+      const floatBuffer = new Float32Array(archived.vadFloatBuffer.length);
+      floatBuffer.set(archived.vadFloatBuffer);
+      this.channelVadFloatBuffers.set(archived.name, floatBuffer);
+      this.channelVadBufferIdx.set(archived.name, archived.vadBufferIdx);
+      if (archived.vadState !== null && archived.vadState !== undefined) {
+        this.channelVads.get(archived.name)!.restore!(archived.vadState);
+      }
+    }
+
+    this.confirmedTurnOrders = new Set(snapshot.confirmedTurnOrders);
+
+    if (this.speakerHistory && snapshot.speakerHistory) {
+      this.speakerHistory.clear();
+      for (const [speaker, entry] of Object.entries(snapshot.speakerHistory)) {
+        const map = new Map<string, number>();
+        for (const [channel, score] of Object.entries(entry))
+          map.set(channel, score);
+        this.speakerHistory.set(speaker, map);
+      }
+    }
+
+    return true;
+  }
+
+  /** Run `VadDetector.restore` against a throwaway check without mutating. */
+  private probeVadRestore(vad: VadDetector, state: unknown): boolean {
+    const original =
+      typeof vad.snapshot === "function" ? vad.snapshot() : undefined;
+    let ok = false;
+    try {
+      ok = vad.restore!(state);
+    } catch {
+      ok = false;
+    }
+    if (ok && original !== undefined) {
+      try {
+        vad.restore!(original);
+      } catch {
+        // Best-effort rollback; the detector's own finite-state guards keep it
+        // functional even if this fails.
+      }
+    }
+    return ok;
+  }
+
+  /** Structural validation shared by the restore path. */
+  private validateDualChannelSnapshot(
+    snapshot: DualChannelSnapshot,
+  ): string | undefined {
+    if (typeof snapshot !== "object" || snapshot === null)
+      return "snapshot is not an object";
+    if (snapshot.version !== 1)
+      return `unsupported snapshot version ${String(snapshot.version)}`;
+    const { timeline, channels, confirmedTurnOrders } = snapshot;
+    if (
+      typeof timeline !== "object" ||
+      timeline === null ||
+      !Number.isFinite(timeline.windowMs) ||
+      !Number.isFinite(timeline.confirmedTs) ||
+      timeline.confirmedTs < 0 ||
+      !Array.isArray(timeline.frames)
+    ) {
+      return "corrupt timeline";
+    }
+    if (timeline.windowMs !== this.attributionParams!.timelineWindowMs) {
+      return "timeline window does not match this transcriber's configuration";
+    }
+    if (
+      !Array.isArray(channels) ||
+      channels.length !== this.channelNames!.length
+    )
+      return "channel count mismatch";
+    const seen = new Set<string>();
+    for (const channel of channels) {
+      if (
+        typeof channel !== "object" ||
+        channel === null ||
+        !this.channelNames!.includes(channel.name) ||
+        seen.has(channel.name) ||
+        !Array.isArray(channel.pendingSamples) ||
+        channel.pendingSamples.some((n) => !Number.isFinite(n)) ||
+        !Number.isFinite(channel.samplesReceived) ||
+        channel.samplesReceived < 0 ||
+        !Array.isArray(channel.vadFloatBuffer) ||
+        channel.vadFloatBuffer.some((n) => !Number.isFinite(n)) ||
+        !Number.isFinite(channel.vadBufferIdx) ||
+        channel.vadBufferIdx < 0 ||
+        channel.vadBufferIdx > channel.vadFloatBuffer.length
+      ) {
+        return `corrupt channel state for "${channel?.name ?? "unknown"}"`;
+      }
+      seen.add(channel.name);
+    }
+    if (
+      !Array.isArray(confirmedTurnOrders) ||
+      confirmedTurnOrders.some((n) => !Number.isFinite(n))
+    ) {
+      return "corrupt turn ledger";
+    }
+    return undefined;
   }
 
   /**
